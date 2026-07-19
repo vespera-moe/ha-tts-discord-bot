@@ -1,0 +1,99 @@
+services:
+  bot-gateway:
+    image: ${GATEWAY_IMAGE:-tts-gateway:local}
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 1s
+        max_attempts: 10
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on: [redis]
+
+  tts-worker:
+    image: ${WORKER_IMAGE:-tts-worker:local}
+    build:
+      context: .
+      dockerfile: services/worker/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 4
+      restart_policy:
+        condition: any
+      placement:
+        max_replicas_per_node: 2
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - TTS_ENGINE=${TTS_ENGINE:-melotts}
+      - MELOTTS_URL=http://melotts:8000
+      - MELOTTS_SPEED=${MELOTTS_SPEED:-1.0}
+      - MELOTTS_TIMEOUT_MS=${MELOTTS_TIMEOUT_MS:-120000}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on: [redis, melotts]
+
+  bot-voice:
+    image: ${VOICE_IMAGE:-tts-voice:local}
+    build:
+      context: .
+      dockerfile: services/voice/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 1s
+      update_config:
+        order: stop-first
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on: [redis, bot-gateway]
+
+  melotts:
+    image: ${MELOTTS_IMAGE:-melotts-service:local}
+    build:
+      context: .
+      dockerfile: services/melotts/Dockerfile
+    restart: unless-stopped
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.hostname == tts-worker-2
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+    environment:
+      - MELOTTS_LANGUAGE=KR
+      - MELOTTS_DEVICE=cpu
+      - MELOTTS_SPEED=${MELOTTS_SPEED:-1.0}
+      - MELOTTS_MAX_TEXT_LENGTH=${MELOTTS_MAX_TEXT_LENGTH:-500}
+      - HF_HOME=/models/huggingface
+    volumes:
+      - melotts-models:/models
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    deploy:
+      placement:
+        constraints: [node.role == manager]
+    volumes:
+      - redis-data:/data
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb"]
+
+volumes:
+  redis-data:
+  melotts-models:

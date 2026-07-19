@@ -1,0 +1,70 @@
+#cloud-config
+# ──────────────────────────────────────────────
+# Docker Swarm Manager Node (multipass)
+# 첫 번째 노드 - Swarm 클러스터 초기화
+# ──────────────────────────────────────────────
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - curl
+  - ca-certificates
+  - gnupg
+  - lsb-release
+  - netcat-openbsd
+
+write_files:
+  - path: /etc/sysctl.d/90-docker.conf
+    content: |
+      net.bridge.bridge-nf-call-iptables  = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward                 = 1
+    permissions: "0644"
+
+  - path: /etc/docker/daemon.json
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "10m", "max-file": "3" },
+        "userland-proxy": false
+      }
+    permissions: "0644"
+
+runcmd:
+  # 스왑 비활성화 (Swarm 권장)
+  - swapoff -a
+  - sed -i '/swap/d' /etc/fstab
+
+  # sysctl 적용
+  - sysctl --system
+
+  # Docker 공식 GPG 키 및 저장소 추가
+  - |
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
+    apt-get update
+
+  # Docker Engine, CLI, containerd 설치
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+  # Docker 데몬 활성화
+  - systemctl enable docker
+  - systemctl start docker
+
+  # ubuntu 유저를 docker 그룹에 추가
+  - usermod -aG docker ubuntu
+
+  # 자기 자신의 IP로 Swarm 초기화
+  - |
+    PRIVATE_IP=$(hostname -I | awk '{print $1}')
+    docker swarm init --advertise-addr $PRIVATE_IP
+    # worker join token을 파일로 저장 (Terraform이 읽어감)
+    docker swarm join-token -q worker > /home/ubuntu/worker-token
+    chmod 644 /home/ubuntu/worker-token
+    # 노드 레이블
+    docker node update --label-add role=manager "$(hostname)"
+    docker node update --label-add redis=true "$(hostname)"
+    echo 'Swarm initialized successfully!'

@@ -1,0 +1,233 @@
+# Infra — Multipass 기반 Docker Swarm 배포
+
+macOS 호스트에서 Multipass Ubuntu VM을 만들고, Terraform과 cloud-init으로 Docker Swarm 클러스터를 구성합니다. 이 디렉터리는 로컬에서 `tts-discord-bot`의 분산 배포를 검증하기 위한 인프라입니다.
+
+애플리케이션 이미지 빌드·배포 스크립트는 이 디렉터리의 `scripts/`에 있으며, 실제 Stack 정의는 프로젝트 루트의 [`docker-compose.yml`](../docker-compose.yml)에 있습니다.
+
+## 기본 구성
+
+Terraform 기본값은 Ubuntu 24.04 VM 네 대입니다.
+
+| 노드 | 역할 | CPU / 메모리 / 디스크 |
+|---|---|---|
+| `tts-manager-1` | Swarm manager, Redis 배치 대상 | 2 / 4 GB / 15 GB |
+| `tts-worker-1` ~ `tts-worker-3` | Swarm worker | 각 4 / 4 GB / 15 GB |
+
+`vm_prefix`, 노드 수, 자원 사양은 [`variables.tf`](./variables.tf)에서 조정할 수 있습니다. 기본 배포는 다음 서비스를 생성합니다.
+
+| 서비스 | Replica | 비고 |
+|---|---:|---|
+| `tts_bot-gateway` | 1 | Discord Gateway 연결 |
+| `tts_tts-worker` | 4 | 노드당 최대 2개 task |
+| `tts_bot-voice` | 1 | Discord 음성 재생 |
+| `tts_melotts` | 1 | CPU 기반 MeloTTS HTTP 서비스, 메모리 한도 4 GB |
+| `tts_redis` | 1 | manager 노드에 고정, AOF 및 named volume 사용 |
+
+서비스에 worker 노드 제약은 없으므로 `tts-worker`, Gateway, Voice, MeloTTS task는 Swarm 스케줄러가 배치합니다. `tts-worker`는 노드당 최대 2개로 제한됩니다.
+
+```text
+macOS host
+├── tts-manager-1  (Swarm manager, Redis)
+└── tts-worker-1..3 (Swarm workers)
+      └── 모든 노드에 로컬 이미지 적재
+```
+
+## 디렉터리 구조
+
+```text
+infra/
+├── provider.tf                        # Multipass, local provider 요구 사항
+├── variables.tf                       # VM 이미지·이름·개수·자원 기본값
+├── compute.tf                         # manager/worker VM, join token 캡처
+├── outputs.tf                         # 노드 이름·IP 및 join token 출력
+├── templates/
+│   ├── cloud-init-swarm-init.yaml.tftpl # Docker 설치 및 manager swarm init
+│   └── cloud-init-swarm-join.yaml.tftpl # Docker 설치 및 worker swarm join
+└── scripts/
+    ├── build-and-push.sh              # 이미지 4종 빌드 후 모든 노드에 전송
+    ├── deploy.sh                      # compose와 .env 전송 후 stack deploy
+    ├── status.sh                      # 노드, 서비스, task, 로그 조회
+    └── destroy.sh                     # Stack 및 인프라 정리
+```
+
+## 사전 요구 사항
+
+- macOS
+- Docker Desktop 또는 Docker CLI/daemon
+- Multipass
+- Terraform 1.5 이상
+- 프로젝트 루트에 준비한 `.env`
+
+Multipass daemon이 응답하지 않으면 VM을 만들기 전에 다음 명령으로 재시작합니다.
+
+```bash
+sudo launchctl kickstart -k system/com.canonical.multipassd
+```
+
+`.env`는 프로젝트 루트의 `.env.example`에서 복사해 만듭니다. 적어도 `DISCORD_TOKEN`을 실제 Bot Token으로 바꾸어야 합니다. 기본 배포 TTS 엔진은 `melotts`입니다.
+
+```bash
+cd ..
+cp .env.example .env
+```
+
+> `.env`에는 Discord 토큰 등 민감한 값이 있으므로 커밋하지 마세요.
+
+## 배포 순서
+
+모든 명령은 별도 언급이 없으면 프로젝트 루트에서 실행합니다.
+
+### 1. VM 및 Swarm 생성
+
+```bash
+cd infra
+terraform init
+terraform apply -auto-approve -parallelism=1
+cd ..
+```
+
+`-parallelism=1`은 필수입니다. Multipass는 로컬 `multipassd` 소켓을 사용하므로 VM을 병렬 생성하면 `cannot connect to the multipass socket` 오류가 날 수 있습니다.
+
+생성 후 노드와 Terraform 출력을 확인합니다.
+
+```bash
+multipass list
+multipass exec tts-manager-1 -- sudo docker node ls
+cd infra && terraform output && cd ..
+```
+
+worker가 목록에 나타나지 않으면 manager에서 `docker node ls`를, 해당 worker에서 `cloud-init status`를 확인합니다. join token을 가져오는 단계가 실패했다면 manager의 Swarm 초기화 여부를 먼저 확인합니다.
+
+```bash
+multipass exec tts-manager-1 -- sudo docker swarm join-token -q worker
+```
+
+Terraform은 다음 순서로 클러스터를 만듭니다.
+
+1. manager VM을 만들고 cloud-init에서 Docker를 설치한 뒤 `docker swarm init`을 실행합니다.
+2. Terraform의 external data source가 `multipass exec`로 worker join token을 가져옵니다.
+3. worker별 cloud-init에 manager IP와 token을 주입합니다.
+4. worker VM이 Docker를 설치하고 manager의 `2377` 포트가 준비될 때까지 기다린 뒤 Swarm에 합류합니다.
+
+### 2. 서비스 이미지 빌드 및 노드 전송
+
+```bash
+./infra/scripts/build-and-push.sh
+```
+
+스크립트는 다음 이미지를 프로젝트 루트 컨텍스트로 빌드하고 tar로 저장한 뒤, manager와 기본 worker 세 대 모두에 `docker load`합니다.
+
+- `tts-gateway:latest`
+- `tts-worker:latest`
+- `tts-voice:latest`
+- `melotts-service:latest`
+
+로컬 Swarm은 원격 이미지 레지스트리를 사용하지 않으므로, task가 실행될 수 있는 모든 노드에 이미지를 적재해야 합니다.
+
+> `build-and-push.sh`는 현재 기본 노드 이름인 `tts-manager-1`, `tts-worker-1`~`3`을 고정으로 사용합니다. `vm_prefix` 또는 `worker_count`를 변경했다면 스크립트의 `NODES` 배열도 같은 구성으로 갱신하세요.
+
+### 3. Stack 배포
+
+```bash
+./infra/scripts/deploy.sh
+```
+
+스크립트는 `docker-compose.yml`과 `.env`를 manager의 `/home/ubuntu`로 전송하고, 다음 이미지 환경변수를 지정해 `tts` Stack을 배포합니다.
+
+```text
+GATEWAY_IMAGE=tts-gateway:latest
+WORKER_IMAGE=tts-worker:latest
+VOICE_IMAGE=tts-voice:latest
+MELOTTS_IMAGE=melotts-service:latest
+```
+
+manager 이름이 기본값과 다르면 `MANAGER` 환경변수로 지정합니다.
+
+```bash
+MANAGER=my-manager-1 ./infra/scripts/deploy.sh
+```
+
+### 4. 상태 및 로그 확인
+
+```bash
+./infra/scripts/status.sh           # 노드, 서비스, task 전체
+./infra/scripts/status.sh nodes
+./infra/scripts/status.sh services
+./infra/scripts/status.sh ps
+./infra/scripts/status.sh logs      # Gateway 로그
+./infra/scripts/status.sh worker    # TTS Worker 로그
+./infra/scripts/status.sh voice     # Voice 로그
+./infra/scripts/status.sh melotts   # MeloTTS 로그
+```
+
+직접 확인할 때는 manager에서 Docker Swarm 명령을 실행합니다.
+
+```bash
+multipass exec tts-manager-1 -- sudo docker stack services tts
+multipass exec tts-manager-1 -- sudo docker stack ps tts
+```
+
+서비스가 `pending` 상태이면 배치 실패 원인을 확인합니다.
+
+```bash
+multipass exec tts-manager-1 -- sudo docker service ps --no-trunc <service>
+```
+
+이미지 pull 또는 실행 실패 시에는 `build-and-push.sh`를 다시 실행한 뒤, 모든 노드에서 `sudo docker image ls`로 이미지 적재 여부를 확인합니다. MeloTTS가 기동하지 않으면 `./infra/scripts/status.sh melotts` 로그와 노드의 여유 메모리, 모델 볼륨 상태를 함께 확인합니다.
+
+## 재배포 및 장애 테스트
+
+같은 `:latest` 태그를 다시 빌드해 모든 노드에 전송한 경우에도 Swarm이 기존 task를 계속 사용할 수 있습니다. 이미지 전송과 Stack 배포 후 필요한 서비스를 강제로 교체합니다.
+
+```bash
+multipass exec tts-manager-1 -- sudo docker service update --force tts_bot-gateway
+multipass exec tts-manager-1 -- sudo docker service update --force tts_tts-worker
+multipass exec tts-manager-1 -- sudo docker service update --force tts_bot-voice
+multipass exec tts-manager-1 -- sudo docker service update --force tts_melotts
+```
+
+worker 장애 시 task 재스케줄을 확인하려면 다음을 실행합니다.
+
+```bash
+multipass stop tts-worker-1
+./infra/scripts/status.sh ps
+
+multipass start tts-worker-1
+```
+
+## 구성 변경
+
+프로젝트에 `infra/terraform.tfvars`를 만들어 기본값을 덮어쓸 수 있습니다.
+
+```hcl
+worker_count = 3
+worker_cpu   = 4
+worker_mem   = 4
+worker_disk  = 15
+```
+
+변경 사항은 순차 적용합니다.
+
+```bash
+cd infra
+terraform apply -auto-approve -parallelism=1
+```
+
+`manager_count`는 현재 join token과 기본 manager IP를 첫 번째 manager에서 가져오는 구성입니다. 고가용성 manager 구성을 위해 값을 늘리는 용도로는 아직 설계되어 있지 않습니다.
+
+## 정리
+
+먼저 Stack을 삭제한 뒤 Terraform으로 VM을 제거합니다.
+
+```bash
+multipass exec tts-manager-1 -- sudo docker stack rm tts
+
+cd infra
+terraform destroy -auto-approve -parallelism=1
+```
+
+## 관련 문서
+
+- 프로젝트 및 서비스 아키텍처: [`../README.md`](../README.md)
+- Stack 서비스 정의: [`../docker-compose.yml`](../docker-compose.yml)
+- Terraform 변수: [`variables.tf`](./variables.tf)

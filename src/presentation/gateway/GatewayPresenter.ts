@@ -1,0 +1,62 @@
+import { Client, GatewayIntentBits, Events } from 'discord.js';
+import { config } from '../../shared/config.js';
+import { logger } from '../../shared/logger.js';
+import type { EnqueueTtsUseCase } from '../../application/usecases/EnqueueTtsUseCase.js';
+import type { DiscordGatewayVoiceBridge } from '../../infrastructure/discord/RedisVoiceBridge.js';
+
+/**
+ * 게이트웨이 프레젠터.
+ * discord.js 클라이언트를 운영하고, 유스케이스에 입력을 전달한다.
+ */
+export class GatewayPresenter {
+  constructor(
+    private readonly client: Client,
+    private readonly enqueueUseCase: EnqueueTtsUseCase,
+    private readonly voiceBridge: DiscordGatewayVoiceBridge,
+  ) {}
+
+  async start(): Promise<void> {
+    this.client.on(Events.ClientReady, (c) => {
+      logger.info(`gateway ready`, { user: c.user.tag, guilds: c.guilds.cache.size });
+    });
+
+    this.client.on(Events.MessageCreate, async (msg) => {
+      if (msg.author.bot) return;
+      if (!msg.inGuild()) return;
+      if (!msg.content.startsWith(config.botPrefix)) return;
+      const text = msg.content.slice(config.botPrefix.length).trim();
+      if (!text) return;
+
+      const vc = msg.member?.voice?.channel;
+      if (!vc) {
+        logger.warn('user not in voice channel, cannot play', { guildId: msg.guildId });
+        return;
+      }
+
+      await this.enqueueUseCase.execute({
+        guildId: msg.guildId,
+        voiceChannelId: vc.id,
+        text,
+      });
+    });
+
+    await this.client.login(config.discordToken);
+    await this.voiceBridge.start();
+  }
+
+  async stop(): Promise<void> {
+    this.voiceBridge.stop();
+    await this.client.destroy();
+  }
+}
+
+export function createGatewayClient(): Client {
+  return new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.GuildVoiceStates,
+      GatewayIntentBits.MessageContent,
+    ],
+  });
+}
