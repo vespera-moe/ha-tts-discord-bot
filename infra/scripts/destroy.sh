@@ -10,7 +10,7 @@ multipass exec "$MANAGER" -- docker stack rm tts 2>/dev/null || true
 sleep 3
 
 echo "==> Removing VMs..."
-cd "$(dirname "$0")/../infra"
-terraform destroy -auto-approve
+cd "$(dirname "$0")/.."
+terraform destroy -auto-approve -parallelism=1
 
 echo "==> Cleanup complete."
