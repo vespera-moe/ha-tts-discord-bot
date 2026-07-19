@@ -70,6 +70,14 @@ runcmd:
       sleep 5
     done
 
+    if ! nc -z ${init_node_ip} 2377 2>/dev/null; then
+      echo "ERROR: manager did not become reachable after 300 seconds" >&2
+      exit 1
+    fi
+
     PRIVATE_IP=$(hostname -I | awk '{print $1}')
-    docker swarm join --token ${swarm_join_token} ${init_node_ip}:2377 --advertise-addr $PRIVATE_IP
+    if ! docker swarm join --token ${swarm_join_token} ${init_node_ip}:2377 --advertise-addr "$PRIVATE_IP"; then
+      echo "ERROR: worker failed to join Swarm" >&2
+      exit 1
+    fi
     echo "Successfully joined Swarm cluster!"

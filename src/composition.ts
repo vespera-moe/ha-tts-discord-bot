@@ -68,6 +68,8 @@ export async function bootstrap(role: 'gateway' | 'tts-worker' | 'voice') {
           },
           stop: async () => {
             voicePresenter.stop();
+            voice.destroy();
+            await bridge.stop();
             await playConsumer.quit().catch(() => {});
             await bridgeSubscriber.quit().catch(() => {});
           },

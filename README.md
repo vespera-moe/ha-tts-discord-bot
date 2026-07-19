@@ -12,6 +12,7 @@ Discord 텍스트 메시지를 한국어 음성으로 변환해 음성 채널에
 - MeloTTS replica 2대를 서로 다른 노드에 분산 배치
 - 영구 TTS 입력 오류를 `tts:dead-letter` Stream으로 격리
 - Terraform + Multipass로 3-manager Docker Swarm quorum 구성
+- 암호화된 Swarm overlay, MeloTTS/Redis healthcheck, 자원 한도 및 자동 rollback
 
 ## 아키텍처
 
@@ -130,6 +131,11 @@ LOG_LEVEL=info
 | `BOT_PREFIX` | TTS 메시지 접두사, 기본값 `!` |
 | `AUDIO_TTL` | Redis 임시 오디오 보관 시간(초) |
 | `LOG_LEVEL` | `debug`, `info`, `warn`, `error` |
+| `LEADER_LEASE_MS`, `LEADER_RENEW_MS` | Gateway/Voice active lease 시간 |
+| `MELOTTS_MAX_TEXT_LENGTH`, `MELOTTS_SPEAKER` | MeloTTS 입력 한도와 speaker |
+| `REDIS_IMAGE` | digest 또는 고정 버전 Redis 이미지(기본 `redis:7.4.2-alpine`) |
+
+Swarm 배포에서는 `.env`의 토큰을 manager에 복사하지 않습니다. `deploy.sh`가 `discord_token` Swarm secret을 만들고 Gateway에 `DISCORD_TOKEN_FILE=/run/secrets/discord_token`을 전달합니다. 애플리케이션은 해당 secret 파일을 직접 읽습니다.
 
 ## 로컬 실행
 
@@ -173,12 +179,14 @@ manager 3대는 각각 `Leader`, `Reachable`, `Reachable` 상태여야 합니다
 cp .env.example .env
 # .env에 실제 DISCORD_TOKEN 입력
 
+export IMAGE_TAG="git-$(git rev-parse --short HEAD)"
 ./infra/scripts/build-and-push.sh
 ./infra/scripts/deploy.sh
 ./infra/scripts/status.sh
 ```
 
 이미지는 로컬에서 빌드한 후 모든 Swarm 노드에 직접 적재합니다. 레지스트리는 사용하지 않습니다.
+두 스크립트에는 동일한 `IMAGE_TAG`를 전달해야 하며 `latest`는 거부됩니다. Stack 내부 통신은 암호화된 `tts-internal` overlay를 사용합니다.
 
 ### 3. 상태 확인
 
@@ -197,6 +205,8 @@ terraform destroy -auto-approve -parallelism=1
 
 ## 운영 확인 항목
 
+Redis data volume은 Multipass VM의 노드 로컬 볼륨입니다. Primary를 `tts-manager-1`, replica를 worker 1/2에 고정하여 재시작 시 기존 데이터 볼륨을 다시 연결하지만, Sentinel이 replica를 승격한 뒤 해당 노드가 영구 유실되면 자동으로 다른 노드의 볼륨을 이동할 수 없습니다. 또한 정적 `replicaof redis-primary` 시작 명령 때문에 장애 후 Redis 서비스 재시작을 포함한 완전 자동 topology 수렴은 보장되지 않습니다. 운영 수준의 무인 failover와 영속성에는 공유/복제 스토리지 또는 Swarm 외부 관리형 Redis가 필요합니다.
+
 ```bash
 # Sentinel이 현재 primary로 인식하는 주소
 multipass exec tts-manager-1 -- sudo docker exec \
@@ -208,6 +218,20 @@ multipass exec tts-manager-1 -- sudo docker exec \
   $(multipass exec tts-manager-1 -- sudo docker ps -q --filter name=tts_redis-primary) \
   redis-cli INFO replication
 ```
+
+## 향후 운영 과제
+
+아래 항목은 현재 프로젝트의 구현 범위에서 제외하며, 실제 운영 환경으로 확장할 때 별도 작업으로 진행합니다.
+
+- Gateway, Worker, Voice의 기능 기반 readiness/liveness healthcheck
+- Redis ACL·secret 적용과 Redis/MeloTTS 네트워크 분리
+- Sentinel failover 이후 Redis 역할 및 topology의 완전 자동 재수렴
+- 반복 배포, secret 회전, 이미지 검증 및 서비스 수렴 확인을 포함한 배포 자동화 강화
+- 컨테이너 이미지 digest 고정, 취약점 검사 및 Docker 버전 고정
+- primary 장애, worker 강제 종료, 재생 중 leader 전환 등을 포함한 전체 장애 시나리오 자동화
+- 실제 운영 동작에 맞춘 runbook, 복구 절차 및 보안 문서 확장
+
+현재 구성은 Multipass 기반 로컬 Swarm 실험 및 개발 환경을 대상으로 하며, 위 항목까지 포함한 무인 운영 수준의 HA를 보장하지 않습니다.
 
 ## 기술 스택
 

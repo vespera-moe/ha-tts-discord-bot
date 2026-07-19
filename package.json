@@ -6,7 +6,7 @@
     "description": "HA TTS Discord bot with Redis Streams (gateway + worker pattern)",
     "type": "module",
     "scripts": {
-        "build": "tsc",
+        "build": "tsc && mkdir -p dist/infrastructure/redis/scripts && cp src/infrastructure/redis/scripts/*.lua dist/infrastructure/redis/scripts/",
         "start": "node dist/index.js",
         "start:gateway": "node dist/entrypoints/gateway.js",
         "start:worker": "node dist/entrypoints/worker.js",
@@ -16,7 +16,9 @@
         "dev:voice": "tsx watch src/entrypoints/voice.ts",
         "dev:both": "concurrently -n gw,worker -c blue,magenta \"npm:dev:gateway\" \"npm:dev:worker\"",
         "dev:all": "concurrently -n gw,worker,voice -c blue,magenta,green \"npm:dev:gateway\" \"npm:dev:worker\" \"npm:dev:voice\"",
-        "typecheck": "tsc --noEmit"
+        "typecheck": "tsc --noEmit",
+        "test": "node --import tsx --test test/**/*.test.ts",
+        "test:integration": "REQUIRE_REDIS_INTEGRATION=1 node --import tsx --test test/**/*.integration.test.ts"
     },
     "dependencies": {
         "@discordjs/voice": "^0.19.2",
@@ -27,7 +29,8 @@
         "gtts": "^0.2.1",
         "ioredis": "^5.4.1",
         "opusscript": "^0.0.8",
-        "prism-media": "^1.3.5"
+        "prism-media": "^1.3.5",
+        "zod": "^4.4.3"
     },
     "devDependencies": {
         "@types/node": "^22.7.4",

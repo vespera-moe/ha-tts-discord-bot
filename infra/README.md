@@ -10,7 +10,7 @@ Terraform 기본값은 Ubuntu 24.04 VM 여섯 대이며, manager 3대로 Swarm c
 
 | 노드 | 역할 | CPU / 메모리 / 디스크 |
 |---|---|---|
-| `tts-manager-1` | 최초 Swarm manager, Redis Primary 및 Sentinel 1 배치 대상 | 2 / 4 GB / 15 GB |
+| `tts-manager-1` | 최초 Swarm manager, Redis Primary 및 Sentinel 1 고정 배치 | 2 / 4 GB / 15 GB |
 | `tts-manager-2` ~ `tts-manager-3` | 추가 Swarm manager (quorum) | 각 2 / 4 GB / 15 GB |
 | `tts-worker-1` ~ `tts-worker-3` | Swarm worker | 각 4 / 4 GB / 15 GB |
 
@@ -48,8 +48,9 @@ infra/
 │   ├── cloud-init-swarm-manager-join.yaml.tftpl # 추가 manager의 swarm join
 │   └── cloud-init-swarm-join.yaml.tftpl         # worker의 swarm join
 └── scripts/
-    ├── build-and-push.sh              # 이미지 4종 빌드 후 모든 노드에 전송
-    ├── deploy.sh                      # compose와 .env 전송 후 stack deploy
+    ├── build-and-push.sh              # 불변 태그 이미지 4종 빌드 후 모든 노드에 전송
+    ├── deploy.sh                      # compose 전송, Swarm secret 생성 후 stack deploy
+    ├── cloud-init-status.sh            # 전체 노드 cloud-init 상태 조회 및 polling
     ├── status.sh                      # 노드, 서비스, task, 로그 조회
     └── destroy.sh                     # Stack 및 인프라 정리
 ```
@@ -114,6 +115,14 @@ multipass exec tts-manager-1 -- sudo docker node ls
 multipass exec <node-name> -- cloud-init status
 ```
 
+전체 노드를 한 번에 확인하거나 완료까지 polling하려면 다음 스크립트를 사용합니다. 이 스크립트는 `cloud-init status --wait`를 사용하지 않습니다.
+
+```bash
+./infra/scripts/cloud-init-status.sh
+./infra/scripts/cloud-init-status.sh --poll
+TIMEOUT_SECONDS=1200 POLL_INTERVAL_SECONDS=10 ./infra/scripts/cloud-init-status.sh --poll
+```
+
 join token 캡처가 실패하면 첫 manager에서 역할별 token이 정상적으로 생성되는지 확인합니다.
 
 ```bash
@@ -124,15 +133,16 @@ multipass exec tts-manager-1 -- sudo docker swarm join-token -q worker
 ### 2. 서비스 이미지 빌드 및 노드 전송
 
 ```bash
+export IMAGE_TAG="git-$(git rev-parse --short HEAD)"
 ./infra/scripts/build-and-push.sh
 ```
 
 스크립트는 다음 이미지를 프로젝트 루트 컨텍스트로 빌드하고 tar로 저장한 뒤, 기본 manager 세 대와 worker 세 대 모두에 `docker load`합니다.
 
-- `tts-gateway:latest`
-- `tts-worker:latest`
-- `tts-voice:latest`
-- `melotts-service:latest`
+- `tts-gateway:$IMAGE_TAG`
+- `tts-worker:$IMAGE_TAG`
+- `tts-voice:$IMAGE_TAG`
+- `melotts-service:$IMAGE_TAG`
 
 로컬 Swarm은 원격 이미지 레지스트리를 사용하지 않으므로, task가 실행될 수 있는 모든 노드에 이미지를 적재해야 합니다.
 
@@ -148,16 +158,16 @@ multipass exec <node-name> -- sudo docker image ls
 ### 3. Stack 배포
 
 ```bash
-./infra/scripts/deploy.sh
+IMAGE_TAG="$IMAGE_TAG" ./infra/scripts/deploy.sh
 ```
 
-스크립트는 `docker-compose.yml`과 `.env`를 manager의 `/home/ubuntu`로 전송하고, 다음 이미지 환경변수를 지정해 `tts` Stack을 배포합니다.
+스크립트는 `docker-compose.yml`만 manager의 `/home/ubuntu`로 전송합니다. `.env`는 호스트에서 읽으며 Discord token은 manager 파일로 복사하지 않고 외부 `discord_token` Swarm secret으로 생성합니다. Gateway는 `DISCORD_TOKEN_FILE=/run/secrets/discord_token`을 통해 해당 secret을 직접 읽습니다.
 
 ```text
-GATEWAY_IMAGE=tts-gateway:latest
-WORKER_IMAGE=tts-worker:latest
-VOICE_IMAGE=tts-voice:latest
-MELOTTS_IMAGE=melotts-service:latest
+GATEWAY_IMAGE=tts-gateway:$IMAGE_TAG
+WORKER_IMAGE=tts-worker:$IMAGE_TAG
+VOICE_IMAGE=tts-voice:$IMAGE_TAG
+MELOTTS_IMAGE=melotts-service:$IMAGE_TAG
 ```
 
 manager 이름이 기본값과 다르면 `MANAGER` 환경변수로 지정합니다.
@@ -200,7 +210,7 @@ MeloTTS가 기동하지 않으면 서비스 로그와 배치된 노드의 여유
 
 ## 재배포 및 장애 테스트
 
-같은 `:latest` 태그를 다시 빌드해 모든 노드에 전송한 경우에도 Swarm이 기존 task를 계속 사용할 수 있습니다. 이미지 전송과 Stack 배포 후 필요한 서비스를 강제로 교체합니다. `--detach=false`를 추가하면 교체 완료 여부를 기다릴 수 있습니다.
+새 불변 `IMAGE_TAG`로 빌드하고 같은 태그로 배포하면 Stack update가 task를 교체합니다. 서비스 update는 실패 시 이전 이미지로 자동 rollback하도록 설정되어 있습니다. 긴급 강제 교체가 필요하면 `--detach=false`로 완료를 기다릴 수 있습니다.
 
 ```bash
 multipass exec tts-manager-1 -- sudo docker service update --force tts_bot-gateway
@@ -245,6 +255,8 @@ terraform apply -auto-approve -parallelism=1
 > Redis replica와 Sentinel placement는 `tts-manager-1`, `tts-worker-1`, `tts-worker-2` 호스트명을 직접 사용합니다. `vm_prefix`를 변경하거나 worker를 2대 미만으로 줄이면 [`docker-compose.yml`](../docker-compose.yml)의 placement constraint도 함께 수정해야 합니다.
 
 Redis replica 또는 Sentinel task가 `pending` 상태라면 위 호스트명이 실제 Swarm 노드 이름과 일치하는지 먼저 확인합니다.
+
+Stack은 암호화된 `tts-internal` overlay, Redis/MeloTTS healthcheck 및 서비스별 자원 한도를 사용합니다. Redis named volume은 각 Multipass VM의 로컬 디스크에 있으므로 primary와 replica를 데이터가 있는 노드에 고정합니다. Sentinel 승격 후 노드 영구 유실, 볼륨 이동, 정적 `replicaof` 서비스의 완전 자동 재수렴까지 Swarm Compose만으로 안전하게 해결할 수는 없습니다. 그 수준의 무인 장애 복구에는 공유/복제 스토리지 또는 외부 관리형 Redis가 필요합니다.
 
 ## 정리
 

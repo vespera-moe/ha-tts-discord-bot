@@ -13,6 +13,12 @@ export interface TtsRequest {
   readonly text: string;
   /** 요청 시각 (ms) */
   readonly createdAt: number;
+  /** Redis가 원자적으로 발급한 길드별 FIFO 정렬 키 */
+  readonly orderKey: string;
+  /** Redis consumer-group delivery count. Observability only; not a retry attempt. */
+  readonly deliveries?: number;
+  /** Real synthesis attempts, incremented only after ordering and ownership are acquired. */
+  readonly attempts?: number;
 }
 
 /**
@@ -32,4 +38,5 @@ export interface TtsResult {
   readonly audioKey: string;
   /** 생성 완료 시각 (ms) */
   readonly completedAt: number;
+  readonly deliveries?: number;
 }

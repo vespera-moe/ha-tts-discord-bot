@@ -1,6 +1,7 @@
 import type { TtsResult } from '../../domain/entities/TtsRequest.js';
 import type { AudioStoreRepository, TtsPlayQueueRepository } from '../../domain/repositories/TtsRepository.js';
 import { logger } from '../../shared/logger.js';
+import { config } from '../../shared/config.js';
 
 /**
  * 게이트웨이 유스케이스: 워커의 "재생 준비 완료" 신호를 구독해 오디오를 재생.
@@ -27,11 +28,10 @@ export class PlayReadyAudioUseCase {
     await this.queue.ensureGroup();
     logger.info('play queue consumer started', { consumer: this.consumerName });
 
-    const pending = await this.queue.claimPending(this.consumerName, 10);
-    for (const result of pending) await this.handle(result);
-
     while (this.running) {
       try {
+        const pending = await this.queue.claimPending(this.consumerName, 10);
+        for (const reclaimed of pending) await this.handle(reclaimed);
         const result = await this.queue.readOne(this.consumerName, 5000);
         if (result) await this.handle(result);
       } catch (err) {
@@ -48,6 +48,10 @@ export class PlayReadyAudioUseCase {
 
   private async handle(result: TtsResult): Promise<void> {
     try {
+      if (await this.queue.isPlayed(result.id)) {
+        await this.queue.finalizePlayed(result);
+        return;
+      }
       logger.info('play task started', {
         id: result.id,
         requestId: result.requestId,
@@ -57,15 +61,19 @@ export class PlayReadyAudioUseCase {
       const buffer = await this.audio.get(result.audioKey);
       if (!buffer) {
         logger.warn('audio expired before play', { key: result.audioKey });
-        await this.queue.ack(result.id);
+        await this.queue.deadLetter(result, 'audio expired before confirmed playback');
         return;
       }
       await this.player.play(result.guildId, result.voiceChannelId, buffer, result.id);
-      await this.audio.delete(result.audioKey);
-      await this.queue.ack(result.id);
+      // Residual gap: Discord playback is an external side effect and cannot be committed
+      // atomically with Redis. A crash after Discord finishes but before this call can replay once.
+      await this.queue.finalizePlayed(result);
       logger.info('play task completed', { id: result.id, guildId: result.guildId });
     } catch (err) {
       logger.error('play failed; task left pending', { id: result.id, guildId: result.guildId, err });
+      if ((result.deliveries ?? 1) >= config.queueMaxDeliveries) {
+        await this.queue.deadLetter(result, err instanceof Error ? err.message : String(err));
+      }
     }
   }
 }

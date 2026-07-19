@@ -6,7 +6,7 @@ import type { TtsRequest, TtsResult } from '../entities/TtsRequest.js';
  */
 export interface TtsQueueRepository {
   /** 게이트웨이: 텍스트를 큐에 추가하고 발급된 entry id를 반환 */
-  enqueue(req: Omit<TtsRequest, 'id' | 'createdAt'>): Promise<string>;
+  enqueue(req: Omit<TtsRequest, 'id' | 'createdAt' | 'orderKey' | 'deliveries' | 'attempts'>): Promise<string>;
 
   /** 워커: consumer group에서 메시지 1개를 읽어온다. 없으면 null. */
   readOne(consumer: string, blockMs: number): Promise<TtsRequest | null>;
@@ -21,7 +21,16 @@ export interface TtsQueueRepository {
   ensureGroup(): Promise<void>;
 
   /** 영구 실패한 요청을 분석·재처리용 dead-letter Stream으로 이동한다. */
-  deadLetter(request: TtsRequest, reason: string): Promise<void>;
+  deadLetter(request: TtsRequest, reason: string, ownershipToken: string): Promise<boolean>;
+
+  /** Per-guild FIFO gate. A later request must not overtake the guild head. */
+  beginProcessing(request: TtsRequest, ownershipToken: string, ttlMs: number): Promise<number | null>;
+
+  /** Refreshes processing ownership. False means this worker has been fenced out. */
+  heartbeat(request: TtsRequest, ownershipToken: string, ttlMs: number): Promise<boolean>;
+
+  /** Atomically stores audio, idempotently creates one play entry, ACKs/removes guild head. */
+  complete(request: TtsRequest, audioKey: string, buffer: Buffer, ttlSec: number, ownershipToken: string): Promise<boolean>;
 }
 
 /**
@@ -53,4 +62,12 @@ export interface TtsPlayQueueRepository {
   ack(id: string): Promise<void>;
 
   ensureGroup(): Promise<void>;
+
+  deadLetter(result: TtsResult, reason: string): Promise<void>;
+
+  /** True if the Discord side effect was already finalized durably. */
+  isPlayed(id: string): Promise<boolean>;
+
+  /** Atomically records played, ACKs/deletes the work item, and deletes audio. */
+  finalizePlayed(result: TtsResult): Promise<void>;
 }

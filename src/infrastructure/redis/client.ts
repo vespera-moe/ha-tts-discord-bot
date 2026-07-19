@@ -18,12 +18,8 @@ function createClient(name: string): Redis {
     if (config.redisSentinels.length === 0) {
       throw new Error('REDIS_SENTINELS is required when REDIS_MODE=sentinel');
     }
-    const sentinels = config.redisSentinels.map((endpoint) => {
-      const [host, port = '26379'] = endpoint.split(':');
-      return { host, port: Number(port) };
-    });
     return observe(new Redis({
-      sentinels,
+      sentinels: config.redisSentinels,
       name: config.redisMasterName,
       sentinelRetryStrategy: (attempt) => Math.min(attempt * 200, 2_000),
       ...redisOptions(),

@@ -11,13 +11,44 @@ services:
         condition: on-failure
         delay: 1s
         max_attempts: 10
+        window: 30s
+      update_config: &app-update
+        parallelism: 1
+        delay: 10s
+        failure_action: rollback
+        monitor: 30s
+        order: stop-first
+      rollback_config: &app-rollback
+        parallelism: 1
+        delay: 5s
+        monitor: 30s
+        order: stop-first
+      resources: &node-resources
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.10"
+          memory: 128M
     environment:
       - REDIS_URL=redis://redis:6379
-      - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - DISCORD_TOKEN_FILE=/run/secrets/discord_token
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - REDIS_MODE=sentinel
       - REDIS_MASTER_NAME=tts-master
       - REDIS_SENTINELS=tts_redis-sentinel-1:26379,tts_redis-sentinel-2:26379,tts_redis-sentinel-3:26379
+      - LEADER_LEASE_MS=${LEADER_LEASE_MS:-10000}
+      - LEADER_RENEW_MS=${LEADER_RENEW_MS:-3000}
+      - BOT_PREFIX=${BOT_PREFIX:-!}
+      - AUDIO_TTL=${AUDIO_TTL:-300}
+      - QUEUE_CLAIM_IDLE_MS=${QUEUE_CLAIM_IDLE_MS:-150000}
+      - QUEUE_MAX_DELIVERIES=${QUEUE_MAX_DELIVERIES:-5}
+      - QUEUE_RETRY_BASE_MS=${QUEUE_RETRY_BASE_MS:-500}
+      - STREAM_MAX_LEN=${STREAM_MAX_LEN:-100000}
+      - DLQ_MAX_LEN=${DLQ_MAX_LEN:-10000}
+    secrets:
+      - discord_token
+    networks: [tts-internal]
     depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3]
 
   tts-worker:
@@ -30,6 +61,12 @@ services:
       replicas: 4
       restart_policy:
         condition: any
+        delay: 3s
+        max_attempts: 10
+        window: 60s
+      update_config: *app-update
+      rollback_config: *app-rollback
+      resources: *node-resources
       placement:
         max_replicas_per_node: 2
     environment:
@@ -42,6 +79,13 @@ services:
       - MELOTTS_SPEED=${MELOTTS_SPEED:-1.0}
       - MELOTTS_TIMEOUT_MS=${MELOTTS_TIMEOUT_MS:-120000}
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      - AUDIO_TTL=${AUDIO_TTL:-300}
+      - QUEUE_CLAIM_IDLE_MS=${QUEUE_CLAIM_IDLE_MS:-150000}
+      - QUEUE_MAX_DELIVERIES=${QUEUE_MAX_DELIVERIES:-5}
+      - QUEUE_RETRY_BASE_MS=${QUEUE_RETRY_BASE_MS:-500}
+      - STREAM_MAX_LEN=${STREAM_MAX_LEN:-100000}
+      - DLQ_MAX_LEN=${DLQ_MAX_LEN:-10000}
+    networks: [tts-internal]
     depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3, melotts]
 
   bot-voice:
@@ -55,14 +99,31 @@ services:
       restart_policy:
         condition: any
         delay: 1s
+        max_attempts: 10
+        window: 30s
       update_config:
         order: stop-first
+        parallelism: 1
+        delay: 10s
+        failure_action: rollback
+        monitor: 30s
+      rollback_config: *app-rollback
+      resources: *node-resources
     environment:
       - REDIS_URL=redis://redis:6379
       - REDIS_MODE=sentinel
       - REDIS_MASTER_NAME=tts-master
       - REDIS_SENTINELS=tts_redis-sentinel-1:26379,tts_redis-sentinel-2:26379,tts_redis-sentinel-3:26379
       - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LEADER_LEASE_MS=${LEADER_LEASE_MS:-10000}
+      - LEADER_RENEW_MS=${LEADER_RENEW_MS:-3000}
+      - AUDIO_TTL=${AUDIO_TTL:-300}
+      - QUEUE_CLAIM_IDLE_MS=${QUEUE_CLAIM_IDLE_MS:-150000}
+      - QUEUE_MAX_DELIVERIES=${QUEUE_MAX_DELIVERIES:-5}
+      - QUEUE_RETRY_BASE_MS=${QUEUE_RETRY_BASE_MS:-500}
+      - STREAM_MAX_LEN=${STREAM_MAX_LEN:-100000}
+      - DLQ_MAX_LEN=${DLQ_MAX_LEN:-10000}
+    networks: [tts-internal]
     depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3, bot-gateway]
 
   melotts:
@@ -78,6 +139,19 @@ services:
       restart_policy:
         condition: on-failure
         delay: 5s
+        max_attempts: 5
+        window: 180s
+      update_config:
+        parallelism: 1
+        delay: 30s
+        failure_action: rollback
+        monitor: 180s
+        order: start-first
+      rollback_config:
+        parallelism: 1
+        delay: 10s
+        monitor: 180s
+        order: stop-first
       resources:
         limits:
           memory: 4G
@@ -88,76 +162,144 @@ services:
       - MELOTTS_DEVICE=cpu
       - MELOTTS_SPEED=${MELOTTS_SPEED:-1.0}
       - MELOTTS_MAX_TEXT_LENGTH=${MELOTTS_MAX_TEXT_LENGTH:-500}
+      - MELOTTS_SPEAKER=${MELOTTS_SPEAKER:-KR}
       - HF_HOME=/models/huggingface
     volumes:
       - melotts-models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+    networks: [tts-internal]
 
   redis-primary:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     restart: unless-stopped
     deploy:
       placement:
-        constraints: [node.role == manager]
+        constraints: [node.hostname == tts-manager-1]
+      restart_policy: &redis-restart
+        condition: any
+        delay: 5s
+        max_attempts: 10
+        window: 60s
+      resources: &redis-resources
+        limits:
+          cpus: "1.0"
+          memory: 2560M
+        reservations:
+          cpus: "0.10"
+          memory: 256M
     volumes:
       - redis-primary-data:/data
     command: ["redis-server", "--appendonly", "yes", "--min-replicas-to-write", "1", "--min-replicas-max-lag", "10", "--maxmemory", "2gb"]
+    healthcheck: &redis-health
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks: [tts-internal]
 
   redis-replica-1:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     deploy:
       placement:
         constraints: [node.hostname == tts-worker-1]
+      restart_policy: *redis-restart
+      resources: *redis-resources
     volumes:
       - redis-replica-1-data:/data
     command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-primary", "6379"]
+    healthcheck: *redis-health
+    networks: [tts-internal]
 
   redis-replica-2:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     deploy:
       placement:
         constraints: [node.hostname == tts-worker-2]
+      restart_policy: *redis-restart
+      resources: *redis-resources
     volumes:
       - redis-replica-2-data:/data
     command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-primary", "6379"]
+    healthcheck: *redis-health
+    networks: [tts-internal]
 
   redis-sentinel-1:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     deploy:
       placement:
         constraints: [node.hostname == tts-manager-1]
+      restart_policy: *redis-restart
+      resources:
+        limits: {cpus: "0.25", memory: 128M}
+        reservations: {memory: 32M}
     command:
       - sh
       - -c
       - |
         printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
         exec redis-server /tmp/sentinel.conf --sentinel
+    healthcheck: &sentinel-health
+      test: ["CMD", "redis-cli", "-p", "26379", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [tts-internal]
 
   redis-sentinel-2:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     deploy:
       placement:
         constraints: [node.hostname == tts-worker-1]
+      restart_policy: *redis-restart
+      resources:
+        limits: {cpus: "0.25", memory: 128M}
+        reservations: {memory: 32M}
     command:
       - sh
       - -c
       - |
         printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
         exec redis-server /tmp/sentinel.conf --sentinel
+    healthcheck: *sentinel-health
+    networks: [tts-internal]
 
   redis-sentinel-3:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.2-alpine}
     deploy:
       placement:
         constraints: [node.hostname == tts-worker-2]
+      restart_policy: *redis-restart
+      resources:
+        limits: {cpus: "0.25", memory: 128M}
+        reservations: {memory: 32M}
     command:
       - sh
       - -c
       - |
         printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
         exec redis-server /tmp/sentinel.conf --sentinel
+    healthcheck: *sentinel-health
+    networks: [tts-internal]
 
 volumes:
   redis-primary-data:
   redis-replica-1-data:
   redis-replica-2-data:
   melotts-models:
+
+networks:
+  tts-internal:
+    driver: overlay
+    attachable: false
+    driver_opts:
+      encrypted: "true"
+
+secrets:
+  discord_token:
+    external: true

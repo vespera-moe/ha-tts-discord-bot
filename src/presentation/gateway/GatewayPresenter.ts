@@ -23,7 +23,8 @@ export class GatewayPresenter {
       logger.info(`gateway ready`, { user: c.user.tag, guilds: c.guilds.cache.size });
     });
 
-    this.client.on(Events.MessageCreate, async (msg) => {
+    this.client.on(Events.MessageCreate, (msg) => {
+      void (async () => {
       if (msg.author.bot) return;
       if (!msg.inGuild()) return;
       if (!msg.content.startsWith(config.botPrefix)) return;
@@ -41,15 +42,16 @@ export class GatewayPresenter {
         voiceChannelId: vc.id,
         text,
       });
+      })().catch((error) => logger.error('message enqueue failed', { guildId: msg.guildId, error }));
     });
 
-    await this.client.login(config.discordToken);
     await this.voiceBridge.start();
+    await this.client.login(config.discordToken);
     await this.stopped;
   }
 
   async stop(): Promise<void> {
-    this.voiceBridge.stop();
+    await this.voiceBridge.stop();
     await this.client.destroy();
     this.resolveStopped();
   }

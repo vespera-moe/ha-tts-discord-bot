@@ -1,9 +1,15 @@
 #!/bin/bash
 # 호스트에서 Docker 이미지 빌드 후 각 노드에 전송
-# 사용: ./scripts/build-and-push.sh
+# 사용: IMAGE_TAG=<immutable-tag> ./scripts/build-and-push.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."  # 프로젝트 루트로 이동
+
+IMAGE_TAG="${IMAGE_TAG:-}"
+if [[ -z "$IMAGE_TAG" || "$IMAGE_TAG" == "latest" ]]; then
+  echo "ERROR: IMAGE_TAG에 latest가 아닌 불변 배포 태그를 지정하세요 (예: git-$(git rev-parse --short HEAD))." >&2
+  exit 1
+fi
 
 NODES=(
   tts-manager-1
@@ -14,10 +20,10 @@ NODES=(
   tts-worker-3
 )
 IMAGES=(
-  "tts-gateway:latest|services/gateway/Dockerfile|tts-gateway"
-  "tts-worker:latest|services/worker/Dockerfile|tts-worker"
-  "tts-voice:latest|services/voice/Dockerfile|tts-voice"
-  "melotts-service:latest|services/melotts/Dockerfile|melotts-service"
+  "tts-gateway:${IMAGE_TAG}|services/gateway/Dockerfile|tts-gateway"
+  "tts-worker:${IMAGE_TAG}|services/worker/Dockerfile|tts-worker"
+  "tts-voice:${IMAGE_TAG}|services/voice/Dockerfile|tts-voice"
+  "melotts-service:${IMAGE_TAG}|services/melotts/Dockerfile|melotts-service"
 )
 
 for SPEC in "${IMAGES[@]}"; do

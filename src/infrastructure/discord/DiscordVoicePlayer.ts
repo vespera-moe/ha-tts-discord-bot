@@ -3,7 +3,6 @@ import {
   createAudioPlayer,
   createAudioResource,
   entersState,
-  getVoiceConnection,
   joinVoiceChannel,
   StreamType,
   type DiscordGatewayAdapterCreator,
@@ -34,6 +33,7 @@ export class DiscordVoicePlayer {
   private playing = new Map<string, boolean>();
   private cancelActive = new Map<string, (error: Error) => void>();
   private connections = new Map<string, VoiceConnection>();
+  private channelIds = new Map<string, string>();
 
   constructor(private readonly adapterCreator: (guildId: string) => DiscordGatewayAdapterCreator) {}
 
@@ -44,7 +44,12 @@ export class DiscordVoicePlayer {
     buffer: Buffer,
     playStreamId: string,
   ): Promise<void> {
-    let connection = getVoiceConnection(guildId);
+    let connection = this.connections.get(guildId);
+    if (connection && voiceChannelId && this.channelIds.get(guildId) !== voiceChannelId) {
+      logger.info('voice channel changed; replacing connection', { guildId, from: this.channelIds.get(guildId), to: voiceChannelId });
+      this.disconnect(guildId);
+      connection = undefined;
+    }
     if (connection?.state.status === VoiceConnectionStatus.Disconnected) {
       if (!voiceChannelId) throw new Error(`Missing voice channel for guild ${guildId}`);
 
@@ -104,7 +109,7 @@ export class DiscordVoicePlayer {
 
   /** 길드의 음성 채널에 연결하고 플레이어를 구독. */
   connect(guildId: string, voiceChannelId: string): VoiceConnection {
-    const existing = getVoiceConnection(guildId);
+    const existing = this.connections.get(guildId);
     if (existing) {
       return existing;
     }
@@ -117,6 +122,7 @@ export class DiscordVoicePlayer {
       selfMute: false,
     });
     this.connections.set(guildId, conn);
+    this.channelIds.set(guildId, voiceChannelId);
     conn.on('error', (e) => logger.error('voice connection error', { guildId, err: e }));
     conn.on('stateChange', (oldState, newState) => {
       logger.info('voice connection state changed', {
@@ -132,6 +138,7 @@ export class DiscordVoicePlayer {
         && this.connections.get(guildId) === conn
       ) {
         this.connections.delete(guildId);
+        this.channelIds.delete(guildId);
         this.clearGuild(guildId, new Error(`Voice connection was destroyed for guild ${guildId}`));
       }
     });
@@ -153,10 +160,17 @@ export class DiscordVoicePlayer {
 
   /** 길드 연결 해제. */
   disconnect(guildId: string): void {
-    const conn = getVoiceConnection(guildId);
+    const conn = this.connections.get(guildId);
     this.connections.delete(guildId);
+    this.channelIds.delete(guildId);
     conn?.destroy();
     this.clearGuild(guildId, new Error(`Voice connection was closed for guild ${guildId}`));
+  }
+
+  destroy(): void {
+    for (const guildId of [...this.connections.keys()]) this.disconnect(guildId);
+    for (const guildId of [...this.queues.keys()]) this.clearGuild(guildId, new Error('Voice leader stopped'));
+    this.connections.clear(); this.channelIds.clear(); this.players.clear(); this.queues.clear(); this.playing.clear(); this.cancelActive.clear();
   }
 
   /** 일시적인 네트워크 단절은 복구를 기다리고, 강제 퇴장 등은 모든 재생 작업을 정리한다. */
@@ -172,6 +186,7 @@ export class DiscordVoicePlayer {
       if (this.connections.get(guildId) !== conn) return;
 
       this.connections.delete(guildId);
+      this.channelIds.delete(guildId);
       if (conn.state.status !== VoiceConnectionStatus.Destroyed) conn.destroy();
       this.clearGuild(
         guildId,
@@ -211,7 +226,7 @@ export class DiscordVoicePlayer {
     });
 
     try {
-      const conn = getVoiceConnection(guildId);
+      const conn = this.connections.get(guildId);
       const player = this.players.get(guildId);
       if (!conn || !player) {
         throw new Error(`Voice connection is unavailable for guild ${guildId}`);

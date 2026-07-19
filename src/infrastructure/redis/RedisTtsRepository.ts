@@ -1,29 +1,43 @@
-import type Redis from 'ioredis';
+import type { Redis } from 'ioredis';
 import type {
   AudioStoreRepository,
   TtsPlayQueueRepository,
   TtsQueueRepository,
 } from '../../domain/repositories/TtsRepository.js';
 import type { TtsRequest, TtsResult } from '../../domain/entities/TtsRequest.js';
+import { config } from '../../shared/config.js';
+import {
+  enqueueLuaResultSchema,
+  luaStreamIdResultSchema,
+  persistedBase64AudioSchema,
+  redisStreamEntrySchema,
+  ttsPlayFieldsSchema,
+  ttsRequestFieldsSchema,
+  xautoclaimResponseSchema,
+  xpendingDetailsResponseSchema,
+  xreadgroupResponseSchema,
+} from './schemas.js';
+import {
+  BEGIN_PROCESSING_SCRIPT, COMPLETE_SCRIPT, ENQUEUE_SCRIPT, FINALIZE_PLAY_SCRIPT,
+  HEARTBEAT_SCRIPT, PLAY_DLQ_SCRIPT, TTS_DLQ_SCRIPT,
+} from './scripts.js';
 
 const STREAM_KEY = 'tts:queue';
 const GROUP = 'tts-workers';
 const DEAD_LETTER_STREAM_KEY = 'tts:dead-letter';
 const PLAY_STREAM_KEY = 'tts:play';
 const PLAY_GROUP = 'tts-players';
+const PLAY_DEAD_LETTER_STREAM_KEY = 'tts:play:dead-letter';
 
 /** ioredis 기반 TtsQueueRepository 구현. */
 export class RedisTtsQueueRepository implements TtsQueueRepository {
   constructor(private readonly redis: Redis) {}
 
-  async enqueue(req: Omit<TtsRequest, 'id' | 'createdAt'>): Promise<string> {
-    const id = await this.redis.xadd(
-      STREAM_KEY, '*',
-      'guildId', req.guildId,
-      'voiceChannelId', req.voiceChannelId ?? '',
-      'text', req.text,
-    );
-    if (!id) throw new Error('xadd returned null');
+  async enqueue(req: Omit<TtsRequest, 'id' | 'createdAt' | 'orderKey' | 'deliveries' | 'attempts'>): Promise<string> {
+    const [id] = enqueueLuaResultSchema.parse(await this.redis.eval(
+      ENQUEUE_SCRIPT, 3, STREAM_KEY, 'tts:enqueue:sequence', `tts:guild:${req.guildId}:order`,
+      req.guildId, req.voiceChannelId ?? '', req.text,
+    ));
     return id;
   }
 
@@ -40,14 +54,22 @@ export class RedisTtsQueueRepository implements TtsQueueRepository {
   async claimPending(consumer: string, count: number): Promise<TtsRequest[]> {
     const res = await this.redis.xautoclaim(
       STREAM_KEY, GROUP, consumer,
-      30_000, '0-0',
+      config.queueClaimIdleMs, this.claimCursor,
       'COUNT', count,
     );
-    return parseClaimedRequests(res);
+    const envelope = xautoclaimResponseSchema.parse(res);
+    this.claimCursor = envelope[0];
+    const requests = parseRequestEntries(envelope[1]);
+    return this.withDeliveries(requests);
+  }
+  private claimCursor = '0-0';
+
+  private async withDeliveries(requests: TtsRequest[]): Promise<TtsRequest[]> {
+    return Promise.all(requests.map(async (request) => ({ ...request, deliveries: await deliveryCount(this.redis, STREAM_KEY, GROUP, request.id) })));
   }
 
   async ack(id: string): Promise<void> {
-    await this.redis.xack(STREAM_KEY, GROUP, id);
+    await this.redis.multi().xack(STREAM_KEY, GROUP, id).xdel(STREAM_KEY, id).exec();
   }
 
   async ensureGroup(): Promise<void> {
@@ -60,16 +82,32 @@ export class RedisTtsQueueRepository implements TtsQueueRepository {
     }
   }
 
-  async deadLetter(request: TtsRequest, reason: string): Promise<void> {
-    await this.redis.xadd(
-      DEAD_LETTER_STREAM_KEY, '*',
-      'requestId', request.id,
-      'guildId', request.guildId,
-      'voiceChannelId', request.voiceChannelId ?? '',
-      'text', request.text,
-      'reason', reason,
-      'failedAt', String(Date.now()),
-    );
+  async deadLetter(request: TtsRequest, reason: string, ownershipToken: string): Promise<boolean> {
+    return luaBoolean(await this.redis.eval(TTS_DLQ_SCRIPT, 5,
+      DEAD_LETTER_STREAM_KEY, STREAM_KEY, orderSet(request), ownershipKey(request.id), `tts:dlq:${request.id}`,
+      String(config.dlqMaxLen), request.id, request.guildId, request.voiceChannelId ?? '', request.text,
+      reason, String(Date.now()), GROUP, ownershipToken, orderMember(request)));
+  }
+
+  async beginProcessing(request: TtsRequest, ownershipToken: string, ttlMs: number): Promise<number | null> {
+    const value = Number(await this.redis.eval(BEGIN_PROCESSING_SCRIPT, 3,
+      orderSet(request), ownershipKey(request.id), 'tts:attempts', orderMember(request), ownershipToken,
+      String(ttlMs), request.id));
+    return value === 0 ? null : value;
+  }
+
+  async heartbeat(request: TtsRequest, ownershipToken: string, ttlMs: number): Promise<boolean> {
+    return luaBoolean(await this.redis.eval(HEARTBEAT_SCRIPT, 1, ownershipKey(request.id), ownershipToken, String(ttlMs)));
+  }
+
+  async complete(request: TtsRequest, audioKey: string, buffer: Buffer, ttlSec: number, ownershipToken: string): Promise<boolean> {
+    const result = await this.redis.eval(COMPLETE_SCRIPT, 6,
+      audioKey, `tts:completed:${request.id}`, PLAY_STREAM_KEY, STREAM_KEY, orderSet(request), ownershipKey(request.id),
+      buffer.toString('base64'), String(ttlSec), request.id, request.guildId,
+      request.voiceChannelId ?? '', String(Date.now()), GROUP, orderMember(request), ownershipToken);
+    if (!Array.isArray(result) || Number(result[0]) !== 1) return false;
+    luaStreamIdResultSchema.parse(result[1]);
+    return true;
   }
 }
 
@@ -86,7 +124,7 @@ export class RedisAudioStoreRepository implements AudioStoreRepository {
   async get(key: string): Promise<Buffer | null> {
     const val = await this.redis.get(key);
     if (!val) return null;
-    return Buffer.from(val as string, 'base64');
+    return Buffer.from(persistedBase64AudioSchema.parse(val), 'base64');
   }
 
   async delete(key: string): Promise<void> {
@@ -124,14 +162,24 @@ export class RedisTtsPlayQueueRepository implements TtsPlayQueueRepository {
   async claimPending(consumer: string, count: number): Promise<TtsResult[]> {
     const res = await this.redis.xautoclaim(
       PLAY_STREAM_KEY, PLAY_GROUP, consumer,
-      30_000, '0-0',
+      config.queueClaimIdleMs, this.claimCursor,
       'COUNT', count,
     );
-    return parseClaimedPlayResults(res);
+    const envelope = xautoclaimResponseSchema.parse(res);
+    this.claimCursor = envelope[0];
+    const played = await Promise.all(envelope[1].map(async (entry) => {
+      const id = redisStreamEntrySchema.parse(entry)[0];
+      if (!await this.isPlayed(id)) return entry;
+      await this.redis.multi().xack(PLAY_STREAM_KEY, PLAY_GROUP, id).xdel(PLAY_STREAM_KEY, id).exec();
+      return null;
+    }));
+    const results = parsePlayEntries(played.filter((entry) => entry !== null));
+    return Promise.all(results.map(async (result) => ({ ...result, deliveries: await deliveryCount(this.redis, PLAY_STREAM_KEY, PLAY_GROUP, result.id) })));
   }
+  private claimCursor = '0-0';
 
   async ack(id: string): Promise<void> {
-    await this.redis.xack(PLAY_STREAM_KEY, PLAY_GROUP, id);
+    await this.redis.multi().xack(PLAY_STREAM_KEY, PLAY_GROUP, id).xdel(PLAY_STREAM_KEY, id).exec();
   }
 
   async ensureGroup(): Promise<void> {
@@ -142,6 +190,21 @@ export class RedisTtsPlayQueueRepository implements TtsPlayQueueRepository {
       if (!msg.includes('BUSYGROUP')) throw err;
     }
   }
+
+  async deadLetter(result: TtsResult, reason: string): Promise<void> {
+    await this.redis.eval(PLAY_DLQ_SCRIPT, 3, PLAY_DEAD_LETTER_STREAM_KEY, PLAY_STREAM_KEY,
+      `tts:play:dlq:${result.id}`, String(config.dlqMaxLen), result.id, result.requestId,
+      result.guildId, result.audioKey, reason, String(Date.now()), PLAY_GROUP);
+  }
+
+  async isPlayed(id: string): Promise<boolean> {
+    return await this.redis.exists(`tts:played:${id}`) === 1;
+  }
+
+  async finalizePlayed(result: TtsResult): Promise<void> {
+    await this.redis.eval(FINALIZE_PLAY_SCRIPT, 3, `tts:played:${result.id}`, PLAY_STREAM_KEY,
+      result.audioKey, PLAY_GROUP, result.id);
+  }
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────
@@ -150,68 +213,57 @@ function parseFirst(res: unknown): TtsRequest | null {
   return list[0] ?? null;
 }
 
-function parseClaimedRequests(res: unknown): TtsRequest[] {
-  if (!Array.isArray(res) || !Array.isArray(res[1])) return [];
-  return parseRequestEntries(res[1] as [string, string[]][]);
-}
-
 function parseFirstPlay(res: unknown): TtsResult | null {
   const list = parseAllPlay(res);
   return list[0] ?? null;
 }
 
 function parseAllPlay(res: unknown): TtsResult[] {
-  if (!Array.isArray(res)) return [];
-  const out: TtsResult[] = [];
-  for (const [, entries] of res as [string, [string, string[]][]][]) {
-    out.push(...parsePlayEntries(entries));
-  }
-  return out;
+  const envelope = xreadgroupResponseSchema.parse(res);
+  return envelope?.flatMap(([, entries]) => parsePlayEntries(entries)) ?? [];
 }
 
-function parseClaimedPlayResults(res: unknown): TtsResult[] {
-  if (!Array.isArray(res) || !Array.isArray(res[1])) return [];
-  return parsePlayEntries(res[1] as [string, string[]][]);
-}
-
-function parsePlayEntries(entries: [string, string[]][]): TtsResult[] {
-  return entries.map(([id, fields]) => {
-    const map = toObject(fields);
+export function parsePlayEntries(entries: unknown[]): TtsResult[] {
+  return entries.map((value) => {
+    const [id, fields] = redisStreamEntrySchema.parse(value);
+    const map = ttsPlayFieldsSchema.parse(fields);
     return {
       id,
       requestId: map.requestId,
       guildId: map.guildId,
       voiceChannelId: map.voiceChannelId || null,
       audioKey: map.audioKey,
-      completedAt: Number(map.completedAt),
+      completedAt: map.completedAt,
     };
   });
 }
 
 function parseAll(res: unknown): TtsRequest[] {
-  if (!Array.isArray(res)) return [];
-  const out: TtsRequest[] = [];
-  for (const [, entries] of res as [string, [string, string[]][]][]) {
-    out.push(...parseRequestEntries(entries));
-  }
-  return out;
+  const envelope = xreadgroupResponseSchema.parse(res);
+  return envelope?.flatMap(([, entries]) => parseRequestEntries(entries)) ?? [];
 }
 
-function parseRequestEntries(entries: [string, string[]][]): TtsRequest[] {
-  return entries.map(([id, fields]) => {
-    const map = toObject(fields);
+export function parseRequestEntries(entries: unknown[]): TtsRequest[] {
+  return entries.map((value) => {
+    const [id, fields] = redisStreamEntrySchema.parse(value);
+    const map = ttsRequestFieldsSchema.parse(fields);
     return {
       id,
       guildId: map.guildId,
       voiceChannelId: map.voiceChannelId || null,
       text: map.text,
       createdAt: Date.now(),
+      orderKey: map.orderKey,
     };
   });
 }
 
-function toObject(fields: string[]): Record<string, string> {
-  const obj: Record<string, string> = {};
-  for (let i = 0; i < fields.length; i += 2) obj[fields[i]] = fields[i + 1];
-  return obj;
+async function deliveryCount(redis: Redis, stream: string, group: string, id: string): Promise<number> {
+  const rows = xpendingDetailsResponseSchema.parse(await redis.xpending(stream, group, id, id, 1));
+  return rows[0]?.[3] ?? 1;
 }
+
+function ownershipKey(id: string): string { return `tts:processing:${id}`; }
+function orderSet(request: TtsRequest): string { return `tts:guild:${request.guildId}:order`; }
+function orderMember(request: TtsRequest): string { return `${request.orderKey}:${request.id}`; }
+function luaBoolean(value: unknown): boolean { return value === 1 || value === '1'; }
