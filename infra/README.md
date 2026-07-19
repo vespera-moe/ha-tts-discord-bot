@@ -58,12 +58,6 @@ infra/
 - Terraform 1.5 이상
 - 프로젝트 루트에 준비한 `.env`
 
-Multipass daemon이 응답하지 않으면 VM을 만들기 전에 다음 명령으로 재시작합니다.
-
-```bash
-sudo launchctl kickstart -k system/com.canonical.multipassd
-```
-
 `.env`는 프로젝트 루트의 `.env.example`에서 복사해 만듭니다. 적어도 `DISCORD_TOKEN`을 실제 Bot Token으로 바꾸어야 합니다. 기본 배포 TTS 엔진은 `melotts`입니다.
 
 ```bash
@@ -94,12 +88,6 @@ cd ..
 multipass list
 multipass exec tts-manager-1 -- sudo docker node ls
 cd infra && terraform output && cd ..
-```
-
-worker가 목록에 나타나지 않으면 manager에서 `docker node ls`를, 해당 worker에서 `cloud-init status`를 확인합니다. join token을 가져오는 단계가 실패했다면 manager의 Swarm 초기화 여부를 먼저 확인합니다.
-
-```bash
-multipass exec tts-manager-1 -- sudo docker swarm join-token -q worker
 ```
 
 Terraform은 다음 순서로 클러스터를 만듭니다.
@@ -167,14 +155,6 @@ multipass exec tts-manager-1 -- sudo docker stack services tts
 multipass exec tts-manager-1 -- sudo docker stack ps tts
 ```
 
-서비스가 `pending` 상태이면 배치 실패 원인을 확인합니다.
-
-```bash
-multipass exec tts-manager-1 -- sudo docker service ps --no-trunc <service>
-```
-
-이미지 pull 또는 실행 실패 시에는 `build-and-push.sh`를 다시 실행한 뒤, 모든 노드에서 `sudo docker image ls`로 이미지 적재 여부를 확인합니다. MeloTTS가 기동하지 않으면 `./infra/scripts/status.sh melotts` 로그와 노드의 여유 메모리, 모델 볼륨 상태를 함께 확인합니다.
-
 ## 재배포 및 장애 테스트
 
 같은 `:latest` 태그를 다시 빌드해 모든 노드에 전송한 경우에도 Swarm이 기존 task를 계속 사용할 수 있습니다. 이미지 전송과 Stack 배포 후 필요한 서비스를 강제로 교체합니다.
@@ -225,6 +205,18 @@ multipass exec tts-manager-1 -- sudo docker stack rm tts
 cd infra
 terraform destroy -auto-approve -parallelism=1
 ```
+
+## 문제 해결
+
+| 증상 | 확인 및 해결 |
+|---|---|
+| `cannot connect to the multipass socket` | `terraform apply`/`destroy`에 `-parallelism=1`을 붙이고 Multipass daemon 상태를 확인합니다. |
+| worker가 Swarm에 합류하지 않음 | `multipass exec tts-manager-1 -- sudo docker node ls`와 worker의 `cloud-init status`를 확인합니다. |
+| join token 캡처 실패 | `multipass exec tts-manager-1 -- sudo docker swarm join-token -q worker`를 실행해 manager Swarm 초기화 여부를 확인합니다. |
+| 서비스가 `pending` | `multipass exec tts-manager-1 -- sudo docker service ps --no-trunc <service>`로 배치 실패 원인을 봅니다. |
+| 이미지 pull 또는 실행 실패 | `build-and-push.sh`를 다시 실행해 해당 노드에 이미지를 적재합니다. 모든 노드에서 `sudo docker image ls`로 확인할 수 있습니다. |
+| MeloTTS가 기동하지 않음 | `./infra/scripts/status.sh melotts`로 로그를 보고, 노드의 여유 메모리와 모델 볼륨 상태를 확인합니다. |
+| Multipass daemon이 응답하지 않음 | `sudo launchctl kickstart -k system/com.canonical.multipassd`로 daemon을 재시작합니다. |
 
 ## 관련 문서
 

@@ -19,6 +19,9 @@ export interface TtsQueueRepository {
 
   /** 시작 시 consumer group이 없으면 생성 (idempotent) */
   ensureGroup(): Promise<void>;
+
+  /** 영구 실패한 요청을 분석·재처리용 dead-letter Stream으로 이동한다. */
+  deadLetter(request: TtsRequest, reason: string): Promise<void>;
 }
 
 /**

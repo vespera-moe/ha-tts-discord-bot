@@ -6,7 +6,7 @@ services:
       dockerfile: services/gateway/Dockerfile
     restart: unless-stopped
     deploy:
-      replicas: 1
+      replicas: 2
       restart_policy:
         condition: on-failure
         delay: 1s
@@ -15,7 +15,10 @@ services:
       - REDIS_URL=redis://redis:6379
       - DISCORD_TOKEN=${DISCORD_TOKEN}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    depends_on: [redis]
+      - REDIS_MODE=sentinel
+      - REDIS_MASTER_NAME=tts-master
+      - REDIS_SENTINELS=tts_redis-sentinel-1:26379,tts_redis-sentinel-2:26379,tts_redis-sentinel-3:26379
+    depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3]
 
   tts-worker:
     image: ${WORKER_IMAGE:-tts-worker:local}
@@ -32,11 +35,14 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379
       - TTS_ENGINE=${TTS_ENGINE:-melotts}
-      - MELOTTS_URL=http://melotts:8000
+      - MELOTTS_URL=http://tts_melotts:8000
+      - REDIS_MODE=sentinel
+      - REDIS_MASTER_NAME=tts-master
+      - REDIS_SENTINELS=tts_redis-sentinel-1:26379,tts_redis-sentinel-2:26379,tts_redis-sentinel-3:26379
       - MELOTTS_SPEED=${MELOTTS_SPEED:-1.0}
       - MELOTTS_TIMEOUT_MS=${MELOTTS_TIMEOUT_MS:-120000}
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    depends_on: [redis, melotts]
+    depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3, melotts]
 
   bot-voice:
     image: ${VOICE_IMAGE:-tts-voice:local}
@@ -45,7 +51,7 @@ services:
       dockerfile: services/voice/Dockerfile
     restart: unless-stopped
     deploy:
-      replicas: 1
+      replicas: 2
       restart_policy:
         condition: any
         delay: 1s
@@ -53,8 +59,11 @@ services:
         order: stop-first
     environment:
       - REDIS_URL=redis://redis:6379
+      - REDIS_MODE=sentinel
+      - REDIS_MASTER_NAME=tts-master
+      - REDIS_SENTINELS=tts_redis-sentinel-1:26379,tts_redis-sentinel-2:26379,tts_redis-sentinel-3:26379
       - LOG_LEVEL=${LOG_LEVEL:-info}
-    depends_on: [redis, bot-gateway]
+    depends_on: [redis-primary, redis-sentinel-1, redis-sentinel-2, redis-sentinel-3, bot-gateway]
 
   melotts:
     image: ${MELOTTS_IMAGE:-melotts-service:local}
@@ -63,10 +72,9 @@ services:
       dockerfile: services/melotts/Dockerfile
     restart: unless-stopped
     deploy:
-      replicas: 1
+      replicas: 2
       placement:
-        constraints:
-          - node.hostname == tts-worker-2
+        max_replicas_per_node: 1
       restart_policy:
         condition: on-failure
         delay: 5s
@@ -84,16 +92,72 @@ services:
     volumes:
       - melotts-models:/models
 
-  redis:
+  redis-primary:
     image: redis:7-alpine
     restart: unless-stopped
     deploy:
       placement:
         constraints: [node.role == manager]
     volumes:
-      - redis-data:/data
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "2gb"]
+      - redis-primary-data:/data
+    command: ["redis-server", "--appendonly", "yes", "--min-replicas-to-write", "1", "--min-replicas-max-lag", "10", "--maxmemory", "2gb"]
+
+  redis-replica-1:
+    image: redis:7-alpine
+    deploy:
+      placement:
+        constraints: [node.hostname == tts-worker-1]
+    volumes:
+      - redis-replica-1-data:/data
+    command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-primary", "6379"]
+
+  redis-replica-2:
+    image: redis:7-alpine
+    deploy:
+      placement:
+        constraints: [node.hostname == tts-worker-2]
+    volumes:
+      - redis-replica-2-data:/data
+    command: ["redis-server", "--appendonly", "yes", "--replicaof", "redis-primary", "6379"]
+
+  redis-sentinel-1:
+    image: redis:7-alpine
+    deploy:
+      placement:
+        constraints: [node.hostname == tts-manager-1]
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
+        exec redis-server /tmp/sentinel.conf --sentinel
+
+  redis-sentinel-2:
+    image: redis:7-alpine
+    deploy:
+      placement:
+        constraints: [node.hostname == tts-worker-1]
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
+        exec redis-server /tmp/sentinel.conf --sentinel
+
+  redis-sentinel-3:
+    image: redis:7-alpine
+    deploy:
+      placement:
+        constraints: [node.hostname == tts-worker-2]
+    command:
+      - sh
+      - -c
+      - |
+        printf '%s\n' 'port 26379' 'sentinel resolve-hostnames yes' 'sentinel monitor tts-master redis-primary 6379 2' 'sentinel down-after-milliseconds tts-master 5000' 'sentinel failover-timeout tts-master 60000' 'sentinel parallel-syncs tts-master 1' > /tmp/sentinel.conf
+        exec redis-server /tmp/sentinel.conf --sentinel
 
 volumes:
-  redis-data:
+  redis-primary-data:
+  redis-replica-1-data:
+  redis-replica-2-data:
   melotts-models:

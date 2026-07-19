@@ -38,9 +38,19 @@ def load_model() -> None:
     model = loaded
 
 
+def warm_up_model() -> None:
+    if model is None or speaker_id is None:
+        raise RuntimeError("MeloTTS model is not loaded")
+
+    with tempfile.TemporaryDirectory(prefix="melotts-warmup-") as directory:
+        output_path = Path(directory) / "warmup.wav"
+        model.tts_to_file("안녕하세요.", speaker_id, str(output_path), DEFAULT_SPEED)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await asyncio.to_thread(load_model)
+    await asyncio.to_thread(warm_up_model)
     yield
 
 
@@ -66,13 +76,16 @@ async def synthesize(request: SynthesisRequest) -> Response:
     async with inference_lock:
         with tempfile.TemporaryDirectory(prefix="melotts-") as directory:
             output_path = Path(directory) / "speech.wav"
-            await asyncio.to_thread(
-                model.tts_to_file,
-                text,
-                speaker_id,
-                str(output_path),
-                request.speed,
-            )
+            try:
+                await asyncio.to_thread(
+                    model.tts_to_file,
+                    text,
+                    speaker_id,
+                    str(output_path),
+                    request.speed,
+                )
+            except (KeyError, ValueError) as error:
+                raise HTTPException(status_code=422, detail="text cannot be synthesized") from error
             audio = output_path.read_bytes()
 
     return Response(content=audio, media_type="audio/wav")

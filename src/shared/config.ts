@@ -24,9 +24,16 @@ function float(key: string, fallback: number): number {
   return n;
 }
 
+function csv(key: string): string[] {
+  return (process.env[key] ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+}
+
 export const config = {
   discordToken: required('DISCORD_TOKEN', ''),
   redisUrl: required('REDIS_URL', 'redis://localhost:6379'),
+  redisMode: (process.env.REDIS_MODE ?? 'standalone') as 'standalone' | 'sentinel',
+  redisMasterName: process.env.REDIS_MASTER_NAME ?? 'tts-master',
+  redisSentinels: csv('REDIS_SENTINELS'),
   ttsEngine: required('TTS_ENGINE', 'melotts'),
   googleCredentials: process.env.GOOGLE_APPLICATION_CREDENTIALS,
   azureSpeechKey: process.env.AZURE_SPEECH_KEY,
@@ -35,6 +42,8 @@ export const config = {
   melottsUrl: process.env.MELOTTS_URL ?? 'http://melotts:8000',
   melottsSpeed: float('MELOTTS_SPEED', 1),
   melottsTimeoutMs: int('MELOTTS_TIMEOUT_MS', 120_000),
+  leaderLeaseMs: int('LEADER_LEASE_MS', 10_000),
+  leaderRenewMs: int('LEADER_RENEW_MS', 3_000),
   botPrefix: required('BOT_PREFIX', '!'),
   audioTtl: int('AUDIO_TTL', 300),
   logLevel: (process.env.LOG_LEVEL ?? 'info') as 'debug' | 'info' | 'warn' | 'error',

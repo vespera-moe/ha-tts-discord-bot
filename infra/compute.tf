@@ -13,21 +13,18 @@
 # ── Manager Node (Swarm 초기화) ───────────────
 
 resource "local_file" "manager_cloudinit" {
-  count    = var.manager_count
-  filename = "${path.module}/.generated/${var.vm_prefix}-manager-${count.index + 1}.yaml"
+  filename = "${path.module}/.generated/${var.vm_prefix}-manager-1.yaml"
   content  = templatefile("${path.module}/templates/cloud-init-swarm-init.yaml.tftpl", {})
 }
 
 resource "multipass_instance" "swarm_manager" {
-  count = var.manager_count
-
-  name   = "${var.vm_prefix}-manager-${count.index + 1}"
+  name   = "${var.vm_prefix}-manager-1"
   image  = var.image
   cpus   = var.manager_cpu
   memory = "${var.manager_mem}GB"
   disk   = "${var.manager_disk}GB"
 
-  cloudinit_file = local_file.manager_cloudinit[count.index].filename
+  cloudinit_file = local_file.manager_cloudinit.filename
 
   depends_on = [local_file.manager_cloudinit]
 }
@@ -68,8 +65,52 @@ data "external" "swarm_token" {
 }
 
 locals {
-  swarm_join_token = data.external.swarm_token.result.token
-  manager_ip       = multipass_instance.swarm_manager[0].ipv4
+  swarm_worker_join_token = data.external.swarm_token.result.token
+  manager_ip              = multipass_instance.swarm_manager.ipv4
+}
+
+# ── Additional Manager Nodes ─────────────────
+# 첫 manager가 생성한 manager join token을 읽은 뒤 quorum manager로 합류한다.
+data "external" "swarm_manager_token" {
+  program = ["sh", "-c", <<-EOT
+    MANAGER="${var.vm_prefix}-manager-1"
+    for i in $(seq 1 60); do
+      TOKEN=$(multipass exec "$MANAGER" -- sudo docker swarm join-token -q manager 2>/dev/null || true)
+      if [ -n "$TOKEN" ]; then
+        printf '{"token":"%s"}' "$TOKEN"
+        exit 0
+      fi
+      sleep 5
+    done
+    echo "ERROR: manager join token not captured" >&2
+    exit 1
+  EOT
+  ]
+
+  depends_on = [multipass_instance.swarm_manager]
+}
+
+resource "local_file" "additional_manager_cloudinit" {
+  count    = max(var.manager_count - 1, 0)
+  filename = "${path.module}/.generated/${var.vm_prefix}-manager-${count.index + 2}.yaml"
+  content = templatefile("${path.module}/templates/cloud-init-swarm-manager-join.yaml.tftpl", {
+    swarm_join_token = data.external.swarm_manager_token.result.token
+    init_node_ip     = local.manager_ip
+  })
+}
+
+resource "multipass_instance" "additional_swarm_manager" {
+  count = max(var.manager_count - 1, 0)
+
+  name   = "${var.vm_prefix}-manager-${count.index + 2}"
+  image  = var.image
+  cpus   = var.manager_cpu
+  memory = "${var.manager_mem}GB"
+  disk   = "${var.manager_disk}GB"
+
+  cloudinit_file = local_file.additional_manager_cloudinit[count.index].filename
+
+  depends_on = [local_file.additional_manager_cloudinit]
 }
 
 # ── Worker Nodes ──────────────────────────────
@@ -78,7 +119,7 @@ resource "local_file" "worker_cloudinit" {
   count    = var.worker_count
   filename = "${path.module}/.generated/${var.vm_prefix}-worker-${count.index + 1}.yaml"
   content = templatefile("${path.module}/templates/cloud-init-swarm-join.yaml.tftpl", {
-    swarm_join_token = local.swarm_join_token
+    swarm_join_token = local.swarm_worker_join_token
     init_node_ip     = local.manager_ip
   })
 

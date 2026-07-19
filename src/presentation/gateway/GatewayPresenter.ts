@@ -9,6 +9,9 @@ import type { DiscordGatewayVoiceBridge } from '../../infrastructure/discord/Red
  * discord.js 클라이언트를 운영하고, 유스케이스에 입력을 전달한다.
  */
 export class GatewayPresenter {
+  private stopped = new Promise<void>((resolve) => { this.resolveStopped = resolve; });
+  private resolveStopped!: () => void;
+
   constructor(
     private readonly client: Client,
     private readonly enqueueUseCase: EnqueueTtsUseCase,
@@ -42,11 +45,13 @@ export class GatewayPresenter {
 
     await this.client.login(config.discordToken);
     await this.voiceBridge.start();
+    await this.stopped;
   }
 
   async stop(): Promise<void> {
     this.voiceBridge.stop();
     await this.client.destroy();
+    this.resolveStopped();
   }
 }
 

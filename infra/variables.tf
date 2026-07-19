@@ -19,9 +19,9 @@ variable "vm_prefix" {
 # ──────────────────────────────────────────────
 
 variable "manager_count" {
-  description = "Swarm 매니저 노드 수"
+  description = "Swarm 매니저 노드 수 (control plane HA를 위해 홀수 권장)"
   type        = number
-  default     = 1
+  default     = 3
 }
 
 variable "worker_count" {

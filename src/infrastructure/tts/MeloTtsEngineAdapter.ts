@@ -6,6 +6,17 @@ export interface MeloTtsEngineOptions {
   timeoutMs: number;
 }
 
+export class MeloTtsRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'MeloTtsRequestError';
+  }
+
+  get retryable(): boolean {
+    return this.status === 408 || this.status === 429 || this.status >= 500;
+  }
+}
+
 export class MeloTtsEngineAdapter implements TtsEngine {
   readonly name = 'melotts';
 
@@ -21,7 +32,10 @@ export class MeloTtsEngineAdapter implements TtsEngine {
 
     if (!response.ok) {
       const detail = await response.text().catch(() => '');
-      throw new Error(`MeloTTS request failed (${response.status}): ${detail.slice(0, 500)}`);
+      throw new MeloTtsRequestError(
+        response.status,
+        `MeloTTS request failed (${response.status}): ${detail.slice(0, 500)}`,
+      );
     }
 
     const contentType = response.headers.get('content-type') ?? '';

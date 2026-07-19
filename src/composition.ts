@@ -14,6 +14,8 @@ import { createGatewayClient, GatewayPresenter } from './presentation/gateway/Ga
 import { WorkerPresenter } from './presentation/worker/WorkerPresenter.js';
 import { VoicePresenter } from './presentation/voice/VoicePresenter.js';
 import { DiscordGatewayVoiceBridge, RedisVoiceAdapterBridge } from './infrastructure/discord/RedisVoiceBridge.js';
+import { RedisLease } from './infrastructure/redis/RedisLease.js';
+import { LeaderPresenter } from './presentation/shared/LeaderPresenter.js';
 import { hostname } from 'node:os';
 
 /**
@@ -25,11 +27,16 @@ export async function bootstrap(role: 'gateway' | 'tts-worker' | 'voice') {
   if (role === 'gateway') {
     const queue = new RedisTtsQueueRepository(redis);
     const voiceSubscriber = createSubscriber();
-    const client = createGatewayClient();
-    const voiceBridge = new DiscordGatewayVoiceBridge(client, redis, voiceSubscriber);
-
     const enqueueUseCase = new EnqueueTtsUseCase(queue);
-    const presenter = new GatewayPresenter(client, enqueueUseCase, voiceBridge);
+    const presenter = new LeaderPresenter(
+      () => new RedisLease(redis, 'leader:gateway'),
+      () => {
+        const client = createGatewayClient();
+        const voiceBridge = new DiscordGatewayVoiceBridge(client, redis, voiceSubscriber);
+        return new GatewayPresenter(client, enqueueUseCase, voiceBridge);
+      },
+      'gateway',
+    );
 
     return {
       start: () => presenter.start(),
@@ -43,25 +50,37 @@ export async function bootstrap(role: 'gateway' | 'tts-worker' | 'voice') {
 
   if (role === 'voice') {
     const audio = new RedisAudioStoreRepository(redis);
-    const playConsumer = createSubscriber();
-    const bridgeSubscriber = createSubscriber();
-    const playQueue = new RedisTtsPlayQueueRepository(playConsumer);
-    const bridge = new RedisVoiceAdapterBridge(redis, bridgeSubscriber);
-    const voice = new DiscordVoicePlayer((guildId) => bridge.createAdapter(guildId));
-    const consumer = `voice-${hostname()}-${process.pid}`;
-    const playUseCase = new PlayReadyAudioUseCase(playQueue, audio, voice, consumer);
-    const presenter = new VoicePresenter(playUseCase);
+    const presenter = new LeaderPresenter(
+      () => new RedisLease(redis, 'leader:voice'),
+      () => {
+        const playConsumer = createSubscriber();
+        const bridgeSubscriber = createSubscriber();
+        const playQueue = new RedisTtsPlayQueueRepository(playConsumer);
+        const bridge = new RedisVoiceAdapterBridge(redis, bridgeSubscriber);
+        const voice = new DiscordVoicePlayer((guildId) => bridge.createAdapter(guildId));
+        const consumer = `voice-${hostname()}-${process.pid}-${Date.now()}`;
+        const playUseCase = new PlayReadyAudioUseCase(playQueue, audio, voice, consumer);
+        const voicePresenter = new VoicePresenter(playUseCase);
+        return {
+          start: async () => {
+            await bridge.start();
+            await voicePresenter.start();
+          },
+          stop: async () => {
+            voicePresenter.stop();
+            await playConsumer.quit().catch(() => {});
+            await bridgeSubscriber.quit().catch(() => {});
+          },
+        };
+      },
+      'voice',
+    );
 
     return {
-      start: async () => {
-        await bridge.start();
-        await presenter.start();
-      },
+      start: () => presenter.start(),
       stop: async () => {
-        presenter.stop();
+        await presenter.stop();
         await closeRedis();
-        await playConsumer.quit().catch(() => {});
-        await bridgeSubscriber.quit().catch(() => {});
       },
     };
   }

@@ -5,7 +5,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."  # 프로젝트 루트로 이동
 
-NODES=(tts-manager-1 tts-worker-1 tts-worker-2 tts-worker-3)
+NODES=(
+  tts-manager-1
+  tts-manager-2
+  tts-manager-3
+  tts-worker-1
+  tts-worker-2
+  tts-worker-3
+)
 IMAGES=(
   "tts-gateway:latest|services/gateway/Dockerfile|tts-gateway"
   "tts-worker:latest|services/worker/Dockerfile|tts-worker"

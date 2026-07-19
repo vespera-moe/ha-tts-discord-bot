@@ -8,6 +8,7 @@ import type { TtsRequest, TtsResult } from '../../domain/entities/TtsRequest.js'
 
 const STREAM_KEY = 'tts:queue';
 const GROUP = 'tts-workers';
+const DEAD_LETTER_STREAM_KEY = 'tts:dead-letter';
 const PLAY_STREAM_KEY = 'tts:play';
 const PLAY_GROUP = 'tts-players';
 
@@ -57,6 +58,18 @@ export class RedisTtsQueueRepository implements TtsQueueRepository {
       const msg = (err as Error).message ?? '';
       if (!msg.includes('BUSYGROUP')) throw err;
     }
+  }
+
+  async deadLetter(request: TtsRequest, reason: string): Promise<void> {
+    await this.redis.xadd(
+      DEAD_LETTER_STREAM_KEY, '*',
+      'requestId', request.id,
+      'guildId', request.guildId,
+      'voiceChannelId', request.voiceChannelId ?? '',
+      'text', request.text,
+      'reason', reason,
+      'failedAt', String(Date.now()),
+    );
   }
 }
 

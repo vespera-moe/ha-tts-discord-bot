@@ -6,6 +6,7 @@ import type {
 } from '../../domain/repositories/TtsRepository.js';
 import type { TtsRequest } from '../../domain/entities/TtsRequest.js';
 import { logger } from '../../shared/logger.js';
+import { MeloTtsRequestError } from '../../infrastructure/tts/MeloTtsEngineAdapter.js';
 
 /**
  * 워커 유스케이스: 큐에서 텍스트를 꺼내 TTS 생성 후 오디오 저장 + 게이트웨이 알림.
@@ -66,8 +67,12 @@ export class ProcessTtsUseCase {
       logger.debug('tts done', { id: req.id, bytes: buffer.length });
     } catch (err) {
       logger.error('tts failed', { id: req.id, err });
-      // ack 하지 않으면 다른 워커가 재처리 가능 (PEL). 여기서는 즉시 ack해 무한 재시도 방지.
-      await this.queue.ack(req.id).catch(() => {});
+      if (err instanceof MeloTtsRequestError && !err.retryable) {
+        await this.queue.deadLetter(req, err.message);
+        await this.queue.ack(req.id);
+        logger.warn('invalid tts request moved to dead letter queue', { id: req.id, status: err.status });
+      }
+      // 네트워크, Redis, MeloTTS 5xx/timeout은 ACK하지 않는다. PEL에 남아 다른 워커가 회수한다.
     }
   }
 }
